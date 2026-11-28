@@ -170,3 +170,6 @@ model/
 *.pt
 model/
 *.pt
+
+scripts/
+report.md

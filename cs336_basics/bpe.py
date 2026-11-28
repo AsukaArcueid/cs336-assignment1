@@ -281,7 +281,7 @@ class Tokenizer:
     
     
     def decode(self, ids: list[int]) -> str:
-        ids=ids.tolist()
+        ids=ids.tolist() if hasattr(ids,'tolist') else ids
         ans=b''
         for i in ids:
             ans+=self.vocab.get(i)
