@@ -3,6 +3,10 @@ from einops import rearrange, einsum
 import math
 import sys
 import os
+import json
+import time
+import resource
+from collections import deque
 from collections.abc import Iterable,Callable
 from typing import IO, Any, BinaryIO, Optional
 import numpy as np
@@ -591,6 +595,178 @@ def train(vocab_size: int,
             if i%save_every==0 and i!=0:
                 save_checkpoint(model,optimizer,i,out)
         print(f'iter{i}:loss={loss.item()}')
+    save_checkpoint(model,optimizer,iteration_step,out)
+    return model
+
+def train_with_log(vocab_size: int,
+    context_length: int,
+    d_model: int,
+    num_layers: int,
+    num_heads: int,
+    d_ff: int,
+    out,
+    batch_size,
+    iteration_step,
+    data_source,
+    warmup_iters,
+    cosine_cycle_iters,
+    device=None,
+    dtype=None,
+    rope_theta=10000,
+    lr=1e-3,
+    min_learning_rate=1e-4, #将lr当作max_learning_rate
+    betas=(0.9, 0.999),
+    eps=1e-8,
+    weight_decay=1e-2,
+    max_norm=1,
+    save_every=None,
+    autocast_dtype=None,
+    val_data_source=None,
+    data_limit=None,
+    metrics_path=None,
+    metrics_append=False,
+    log_every=10,
+    eval_every=None,
+    eval_batches=20,
+    eval_seed=1234,
+    run_name=None,
+    extra_config=None,
+    ):
+    """train() 加实验日志：JSON Lines，第一行 config，中间 step，最后 summary。"""
+    model=Transformer(vocab_size,context_length,d_model,num_layers,num_heads,d_ff,rope_theta,weights=None,device=device,dtype=dtype)
+    model.to(device)
+    optimizer=AdamW(model.parameters(),lr,betas,eps,weight_decay)
+    data=np.memmap(data_source,dtype=np.uint16,mode='r')
+    if data_limit is not None:
+        # 只用前 data_limit 个 token 训练，剩下的留作验证，避免验证集泄漏
+        data = data[:data_limit]
+    val_data = np.memmap(val_data_source,dtype=np.uint16,mode='r') if val_data_source is not None else None
+    if eval_every is None:
+        eval_every = log_every
+
+    metrics_fh = None
+    if metrics_path is not None:
+        parent = os.path.dirname(os.path.abspath(metrics_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        metrics_fh = open(metrics_path, "a" if metrics_append else "w", encoding="utf-8")
+
+        def write_metrics(record):
+            metrics_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            metrics_fh.flush()
+
+        write_metrics({"type": "config",
+                       "run_name": run_name,
+                       "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                       "vocab_size": vocab_size, "context_length": context_length,
+                       "d_model": d_model, "num_layers": num_layers,
+                       "num_heads": num_heads, "d_ff": d_ff, "rope_theta": rope_theta,
+                       "batch_size": batch_size, "iteration_step": iteration_step,
+                       "warmup_iters": warmup_iters, "cosine_cycle_iters": cosine_cycle_iters,
+                       "lr": lr, "min_learning_rate": min_learning_rate,
+                       "betas": list(betas), "eps": eps, "weight_decay": weight_decay,
+                       "max_norm": max_norm, "save_every": save_every,
+                       "data_source": data_source, "val_data_source": val_data_source,
+                       "log_every": log_every, "eval_every": eval_every,
+                       "eval_batches": eval_batches, "eval_seed": eval_seed,
+                       "metrics_append": metrics_append,
+                       "device": str(device), "dtype": str(dtype),
+                       "torch_version": torch.__version__,
+                       "total_params": sum(p.numel() for p in model.parameters()),
+                       **(extra_config or {})})
+
+    def peak_memory():
+        if torch.cuda.is_available() and str(device).startswith("cuda"):
+            return int(torch.cuda.max_memory_allocated(device))
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+
+    def evaluate():
+        g = torch.Generator().manual_seed(eval_seed)
+        total, n = 0.0, 0
+        with torch.no_grad():
+            for _ in range(eval_batches):
+                ix = torch.randint(len(val_data) - context_length, (batch_size,), generator=g)
+                x_list = [torch.from_numpy(val_data[i:i + context_length]).long() for i in ix]
+                y_list = [torch.from_numpy(val_data[i + 1:i + 1 + context_length]).long() for i in ix]
+                X = torch.stack(x_list).to(device)
+                Y = torch.stack(y_list).to(device)
+                logits = model.forward(X)
+                loss = cross_entropy(rearrange(logits, 'batch seq vocab->(batch seq) vocab'),
+                                     rearrange(Y, 'batch seq->(batch seq)'))
+                total += loss.item()
+                n += 1
+        return total / max(n, 1)
+
+    if torch.cuda.is_available() and str(device).startswith("cuda"):
+        torch.cuda.reset_peak_memory_stats(device)
+
+    t_start = time.time()
+    tokens_seen = 0
+    loss_window = deque(maxlen=max(int(log_every), 1))
+    t_last_log = t_start
+    last_val, last_val_step = None, None
+    for i in range(iteration_step):
+        # 1. 计算当前步对应的学习率
+        current_lr = get_lr_cosine_schedule(
+            it=i,
+            max_learning_rate=lr,
+            min_learning_rate=min_learning_rate,
+            warmup_iters=warmup_iters,
+            cosine_cycle_iters=cosine_cycle_iters
+        )
+
+        # 2. 将计算出的学习率注入优化器
+        for param_group in optimizer.param_groups:
+            param_group['lr'] = current_lr
+
+        (X,Y)=get_batch(data,batch_size,context_length,device)
+        result=model.forward(X)
+        loss=cross_entropy(rearrange(result,'batch seq vocab->(batch seq) vocab'),rearrange(Y,'batch seq->(batch seq)'))
+        optimizer.zero_grad()
+        loss.backward()
+        gradient_clipping(model.parameters(),max_norm)
+        optimizer.step()
+        if save_every is not None:
+            if i%save_every==0 and i!=0:
+                save_checkpoint(model,optimizer,i,out)
+        print(f'iter{i}:loss={loss.item()}')
+
+        loss_window.append(loss.item())
+        tokens_seen += batch_size * context_length
+        if val_data is not None and (i + 1) % eval_every == 0:
+            last_val = evaluate()
+            last_val_step = i + 1
+        if metrics_fh is not None and (i + 1) % log_every == 0:
+            now = time.time()
+            write_metrics({"type": "step",
+                           "step": i + 1,
+                           "train_loss": sum(loss_window) / len(loss_window),
+                           "loss_last": loss.item(),
+                           "lr": current_lr,
+                           "wall_seconds": now - t_start,
+                           "step_seconds": now - t_last_log,
+                           "tokens_seen": tokens_seen,
+                           "tokens_per_second": tokens_seen / max(now - t_start, 1e-9),
+                           "peak_mem_bytes": peak_memory(),
+                           "val_loss": last_val,
+                           "val_loss_step": last_val_step})
+            t_last_log = now
+
+    if metrics_fh is not None:
+        now = time.time()
+        summary = {"type": "summary",
+                   "steps_done": iteration_step,
+                   "final_train_loss": loss_window[-1] if loss_window else None,
+                   "final_train_loss_windowed": (sum(loss_window) / len(loss_window)) if loss_window else None,
+                   "wall_seconds": now - t_start,
+                   "tokens_seen": tokens_seen,
+                   "tokens_per_second": tokens_seen / max(now - t_start, 1e-9),
+                   "peak_mem_bytes": peak_memory()}
+        if val_data is not None:
+            summary["final_val_loss"] = evaluate()
+        write_metrics(summary)
+        metrics_fh.close()
+
     save_checkpoint(model,optimizer,iteration_step,out)
     return model
 
