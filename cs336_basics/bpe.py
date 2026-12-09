@@ -66,7 +66,7 @@ def merge(total_count, counts_of_pairs, pair_to_words, merges, next_id, vocab):
     max_freq = max(counts_of_pairs.values())
     candidates = [p for p, freq in counts_of_pairs.items() if freq == max_freq]
     
-    # 平局消除逻辑 (Tie-breaking)
+    # 平局消除逻辑
     # 当有多个频率相同的 pair 时，按照 vocab 中对应的字节串大小来选择最大的
     if len(candidates) == 1:
         best_pair = candidates[0]
@@ -123,23 +123,17 @@ def tokenize(input_path: str, vocab_size: int, special_tokens: list[str], num_wo
         # 初始化阶段不再添加 special_tokens，让 base byte ID 保持为 0-255
         vocab = {i: bytes([i]) for i in range(256)}
         next_id = 256 
-            
-        t0 = time.perf_counter()  # 计时（chunk）
-
+        t0 = time.perf_counter()                              # 计时
         total_count = Counter()
         boundaries = find_chunk_boundaries(f, num_workers, special_tokens[0].encode('utf-8'))
         args_list = [(input_path, start, end, special_tokens) for start, end in zip(boundaries[:-1], boundaries[1:])]
-        
-        t1 = time.perf_counter()  # 计时（pre-tokenization）
-
+        t1 = time.perf_counter()                               # 计时
         print("Starting multiprocessing pre-tokenization...")
         with ProcessPoolExecutor(max_workers=num_workers) as executor:
             results = list(executor.map(pre_tokenize, *zip(*args_list)))
         for r in results:
             total_count.update(r)
-            
-        t2 = time.perf_counter() # 计时（初始化pair及索引）
-
+        t2 = time.perf_counter()                            # 计时
         merge_time = vocab_size - 256 - len(special_tokens)
         counts_of_pairs = Counter()
         pair_to_words = defaultdict(set)
@@ -150,9 +144,7 @@ def tokenize(input_path: str, vocab_size: int, special_tokens: list[str], num_wo
                 pair = (blist[i], blist[i+1])
                 counts_of_pairs[pair] += freq
                 pair_to_words[pair].add(blist)
-
-        t3 = time.perf_counter() # 计时（merge）
-
+        t3 = time.perf_counter()                        # 计时
         print(f"Starting {merge_time} merges...")
         for step in range(merge_time):
             total_count, counts_of_pairs, pair_to_words, merges, vocab = merge(
@@ -167,17 +159,17 @@ def tokenize(input_path: str, vocab_size: int, special_tokens: list[str], num_wo
         offset = len(special_tokens)
         new_vocab = {}
         
-        # 1. 优先放入特殊字符 (ID 从 0 开始)
+        # 优先放入特殊字符 (ID 从 0 开始)
         for i, st in enumerate(special_tokens):
             new_vocab[i] = st.encode("utf-8", errors="ignore")
             
-        # 2. 将原有的 base bytes 和合并出来的新 token 整体往后推 offset 个单位
+        # 将原有的 base bytes 和合并出来的新 token 整体往后推 offset 个单位
         for old_id, b in vocab.items():
             new_vocab[old_id + offset] = b
             
         vocab = new_vocab
 
-        t4 = time.perf_counter() # 计时结束
+        t4 = time.perf_counter()                                # 计时结束
         print(f"find_boundaries: {t1-t0:.2f}s")
         print(f"pre_tokenize:    {t2-t1:.2f}s")
         print(f"build pairs:     {t3-t2:.2f}s")
@@ -348,19 +340,19 @@ if __name__ == "__main__":
     print(f"Starting to tokenize {input_file}...")
     
     with open(input_file, "rb") as f:
-        # 2. 利用你已有的函数寻找基于 EOS 的边界
-        # 假设我们想把 2GB 分成 100 个大的逻辑块来处理
+        # 用已有的函数寻找基于 EOS 的边界
+        # 把 2GB 分成 100 个大的逻辑块来处理
         print("Finding boundaries based on EOS...")
         boundaries = find_chunk_boundaries(f, desired_num_chunks=100, split_special_token=eos_bytes)
         
         with open(output_bin, 'wb') as f_out:
-            # 3. 按照边界读取并 encode
+            # 按照边界读取并 encode
             for i in range(len(boundaries) - 1):
                 start = boundaries[i]
                 end = boundaries[i+1]
                 
                 f.seek(start)
-                # 读取一整块完整的（包含多个完整故事的）文本
+                # 读取一整块完整的文本
                 chunk_text = f.read(end - start).decode('utf-8', errors='replace')
                 
                 if chunk_text:

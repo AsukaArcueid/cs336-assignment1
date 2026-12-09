@@ -26,11 +26,6 @@ class Linear(torch.nn.Module):
         return einsum(self.W,x,"d_out d_in,... d_in -> ... d_out")
     
 class Embedding(torch.nn.Module):
-    '''
-    num_embeddings:vocab_size
-    embedding_dim:d_model
-    embedding用于将token_id通过查embedding_matrix转为一个d_model维的向量，用于以后计算
-    '''
     def __init__(self, num_embeddings, embedding_dim, device=None, dtype=None):
         super().__init__()
         self.embedding=torch.nn.Parameter(torch.randn(num_embeddings,embedding_dim,device=device,dtype=dtype))
@@ -87,7 +82,7 @@ class RotaryPositionalEmbedding(torch.nn.Module):
         self.max_seq_len = max_seq_len
         self.device = device
         
-        # 优化点 1：将 inv_freq 注册为 buffer，这样它会随模型移动到 GPU，且不会被视作训练参数
+        # 将 inv_freq 注册为 buffer，这样它会随模型移动到 GPU，且不会被视作训练参数
         k = torch.arange(0, self.d_k, 2, device=self.device).float()
         inv_freq = 1.0 / (self.theta ** (k / self.d_k))
         self.register_buffer("inv_freq", inv_freq)
@@ -118,13 +113,13 @@ class RotaryPositionalEmbedding(torch.nn.Module):
         x1 = x[..., 0::2]   # 偶数索引元素
         x2 = x[..., 1::2]   # 奇数索引元素
 
-        # 优化点 2：RoPE 的标准做法是 [x1*cos - x2*sin, x1*sin + x2*cos]
-        # 但为了保持维度顺序，我们通常采用交替合并或 chunk 合并
+        # RoPE 的标准做法是 [x1*cos - x2*sin, x1*sin + x2*cos]
+        # 但为了保持维度顺序，通常采用交替合并或 chunk 合并
         # 这里采用 stack 再 flatten 的方式来恢复 [..., d_k] 的交替顺序
         o1 = x1 * cos_emb - x2 * sin_emb
         o2 = x1 * sin_emb + x2 * cos_emb
         
-        # 优化点 3：组合输出。如果直接 cat，维度会变成 [左边全是o1, 右边全是o2]
+        # 组合输出。如果直接 cat，维度会变成 [左边全是o1, 右边全是o2]
         # 我们需要交错排列以匹配原始 x 的 [0,1,2,3...] 结构
         out = torch.stack([o1, o2], dim=-1).flatten(-2)
 
@@ -437,15 +432,15 @@ class SGD(torch.optim.Optimizer):
     def step(self, closure: Optional[Callable] = None):
         loss = None if closure is None else closure()
         for group in self.param_groups:
-            lr = group["lr"]  # Get the learning rate.
+            lr = group["lr"]
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                state = self.state[p]  # Get state associated with p.
-                t = state.get("t", 0)  # Get iteration number from the state, or 0.
-                grad = p.grad.data  # Get the gradient of loss with respect to p.
-                p.data -= lr / math.sqrt(t + 1) * grad  # Update weight tensor in-place.
-                state["t"] = t + 1  # Increment iteration number.
+                state = self.state[p]  # 取与参数 p 关联的状态
+                t = state.get("t", 0)  # 从状态里取迭代次数，没有则用 0
+                grad = p.grad.data  # loss 对 p 的梯度
+                p.data -= lr / math.sqrt(t + 1) * grad  # 原地更新权重张量
+                state["t"] = t + 1 
         return loss
 
 
@@ -461,24 +456,24 @@ class AdamW(torch.optim.Optimizer):
     def step(self,closure: Optional[Callable] = None):
         loss = None if closure is None else closure()
         for group in self.param_groups:
-            lr = group["lr"]  # Get the learning rate.
+            lr = group["lr"]  # 取学习率
             weight_dacay=group['weight_decay']
             eps=group['eps']
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                state = self.state[p]  # Get state associated with p.
-                t = state.get("t", 1)  # Get iteration number from the state, or 0.
+                state = self.state[p]
+                t = state.get("t", 1)  # 从状态里取迭代次数，没有则用 1
                 v=state.get('v',torch.zeros_like(p))
                 m=state.get('m',torch.zeros_like(p))
                 beta1=group['betas'][0]
                 beta2=group['betas'][1]
                 lrt=lr*math.sqrt(1-math.pow(beta2,t))/(1-math.pow(beta1,t))
                 grad = p.grad.data  
-                p.data.mul_(1 - lr*weight_dacay) #p.data -= lr*weight_dacay*p.data的原位计算
-                m.mul_(beta1).add_(grad, alpha=1 - beta1) #m=beta1*m+(1-beta1)*grad
-                v.mul_(beta2).addcmul_(grad, grad, value=1 - beta2) #v=beta2*v+(1-beta2)*grad*grad
-                denom = v.sqrt().add_(eps) #p.data-=lrt*m/(torch.sqrt(v)+eps)
+                p.data.mul_(1 - lr*weight_dacay)  #原位计算
+                m.mul_(beta1).add_(grad, alpha=1 - beta1)
+                v.mul_(beta2).addcmul_(grad, grad, value=1 - beta2) 
+                denom = v.sqrt().add_(eps) 
                 p.data.addcdiv_(m, denom, value=-lrt)
                 state["t"] = t + 1
                 state['m']=m
@@ -571,7 +566,7 @@ def train(vocab_size: int,
     optimizer=AdamW(model.parameters(),lr,betas,eps,weight_decay)
     data=np.memmap(data_source,dtype=np.uint16,mode='r')
     for i in range(iteration_step):
-        # 1. 计算当前步对应的学习率
+        # 计算当前步对应的学习率
         current_lr = get_lr_cosine_schedule(
             it=i, 
             max_learning_rate=lr, 
@@ -580,7 +575,7 @@ def train(vocab_size: int,
             cosine_cycle_iters=cosine_cycle_iters
         )
         
-        # 2. 将计算出的学习率注入优化器
+        # 将计算出的学习率注入优化器
         for param_group in optimizer.param_groups:
             param_group['lr'] = current_lr
 
@@ -706,7 +701,7 @@ def train_with_log(vocab_size: int,
     t_last_log = t_start
     last_val, last_val_step = None, None
     for i in range(iteration_step):
-        # 1. 计算当前步对应的学习率
+        # 计算当前步对应的学习率
         current_lr = get_lr_cosine_schedule(
             it=i,
             max_learning_rate=lr,
@@ -715,7 +710,7 @@ def train_with_log(vocab_size: int,
             cosine_cycle_iters=cosine_cycle_iters
         )
 
-        # 2. 将计算出的学习率注入优化器
+        # 将计算出的学习率注入优化器
         for param_group in optimizer.param_groups:
             param_group['lr'] = current_lr
 
@@ -780,13 +775,12 @@ def decode(
     eos_token_id: int = None
 ):
     """
-    参数:
-        model: Transformer 模型
-        prompt: 输入提示词 Tensor, 形状为 (batch, seq_len)
-        max_tokens: 最大生成长度
-        temperature: 温度参数 tau (公式 23)
-        top_p: 核采样阈值 p (公式 24)
-        eos_token_id: 停止符 ID (如 <|endoftext|>)
+    model: Transformer 模型
+    prompt: 输入提示词, 形状为 (batch, seq_len)
+    max_tokens: 最大生成长度
+    temperature
+    top_p
+    eos_token_id: 停止符 ID (如 <|endoftext|>)
     """
     model.eval()
     device = next(model.parameters()).device
@@ -805,7 +799,7 @@ def decode(
         # 转化为概率分布
         probs = softmax(logits, i=-1)
         
-        # 3. 应用 Top-p
+        # 应用 Top-p
         if top_p < 1.0:
             sorted_probs, sorted_indices = torch.sort(probs, descending=True, dim=-1)
             current_sum = 0.0
@@ -818,15 +812,15 @@ def decode(
                     break
             sorted_probs[cutoff_idx + 1 :] = 0.0
             sorted_probs = sorted_probs / sorted_probs.sum()
-            # 4. 从分布中采样下一个 Token
+            # 从分布中采样下一个 Token
             next_token = sorted_indices[torch.multinomial(sorted_probs, num_samples=1)]
         else:
             next_token = torch.multinomial(probs, num_samples=1)
         
-        # 5. 拼接到当前序列
+        # 拼接到当前序列
         curr_input = torch.cat([curr_input, next_token], dim=0)
         
-        # 6. 检查是否生成了 EOS 停止符
+        # 检查是否生成了 EOS 停止符
         if eos_token_id is not None and (next_token == eos_token_id).all():
             break
             

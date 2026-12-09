@@ -171,5 +171,4 @@ model/
 model/
 *.pt
 
-scripts/
 report.md
